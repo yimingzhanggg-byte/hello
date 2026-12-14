@@ -1,9 +1,9 @@
-"""Core BridgeFish PIMC Expected IMP evaluation engine with caching and cancellation."""
+"""Core BridgeFish Expected IMP evaluation engine with caching, cancellation, and sample reuse."""
 
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import threading
 import time
 from typing import Callable, Literal
@@ -135,6 +135,7 @@ class NodeEvaluation:
     tricks_distribution: dict[int, float]
     imp_distribution: dict[int, float]
     request_id: int = 0
+    config_signature: str = ""
 
     def find_candidate(self, card: Card) -> CandidateEvaluation | None:
         for cand in self.candidates:
@@ -143,24 +144,44 @@ class NodeEvaluation:
         return None
 
 
+def make_global_config_signature(
+    state: PublicGameState,
+    benchmark: BenchmarkConfig,
+    constraints: BeliefConstraints,
+    config: EvaluationConfig,
+    solver: SingleDummySolver,
+) -> str:
+    """Build a canonical signature for all non-state evaluation settings."""
+    return (
+        f"{constraints.cache_key(state.left_defender, state.right_defender)}"
+        f"||{benchmark.cache_key()}||{config.cache_key()}||{solver.cache_id}"
+    )
+
+
 class BridgeFishEvaluator:
-    """Main PIMC Expected IMP evaluation engine with LRU caching & cancellation."""
+    """Main Expected IMP evaluation engine with LRU caching, sample reuse & cancellation."""
 
     def __init__(
         self,
         sampler: ConditionalSampler | None = None,
         solver: SingleDummySolver | None = None,
         cache_capacity: int = 256,
+        sample_cache_capacity: int = 64,
     ) -> None:
         self.sampler = sampler if sampler is not None else ConditionalSampler()
         self.solver = solver if solver is not None else PIMCDDSAdapter()
+        # Independent DDS adapter strictly for Research Mode other-table contract scoring
+        self._other_table_adapter = PIMCDDSAdapter()
         self._cache_capacity = cache_capacity
+        self._sample_cache_capacity = sample_cache_capacity
         self._cache: OrderedDict[str, NodeEvaluation] = OrderedDict()
+        self._sample_cache: OrderedDict[str, tuple[SampleBatch, np.ndarray | int]] = OrderedDict()
         self._lock = threading.Lock()
 
     def clear_cache(self) -> None:
         with self._lock:
             self._cache.clear()
+            self._sample_cache.clear()
 
     def _compute_benchmark_ns_scores(
         self,
@@ -173,12 +194,75 @@ class BridgeFishEvaluator:
             return benchmark.manual_ns_score
         assert benchmark.other_contract is not None
         assert batch is not None
-        if not isinstance(self.solver, PIMCDDSAdapter):
-            raise RuntimeError("Research DDS other-table mode requires PIMCDDSAdapter")
-        other_tricks = self.solver.solve_other_table_contract(
+        other_tricks = self._other_table_adapter.solve_other_table_contract(
             state, batch, benchmark.other_contract, cancel_event=cancel_event
         )
         return calculate_ns_scores_vectorized(benchmark.other_contract, other_tricks)
+
+    def _sample_cache_key(
+        self,
+        state: PublicGameState,
+        belief: BeliefConstraints,
+        benchmark: BenchmarkConfig,
+        n_samples: int,
+        seed: int,
+    ) -> str:
+        lho = state.left_defender
+        rho = state.right_defender
+        unk = ",".join(sorted(c.code for c in state.unknown_cards))
+        lp = ",".join(c.code for c in state.played_by(lho))
+        rp = ",".join(c.code for c in state.played_by(rho))
+        lv = ",".join(sorted(s.letter for s in state.inferred_voids[lho]))
+        rv = ",".join(sorted(s.letter for s in state.inferred_voids[rho]))
+        # Include full play history ONLY if weighter depends on play history (non-uniform)
+        hist_tag = (
+            ""
+            if belief.weighter.cache_id == "UniformWeighter()"
+            else "|H:" + ",".join(f"{s.letter}:{c.code}" for s, c in state.play_history)
+        )
+        return (
+            f"U:{unk}|LP:{lp}|RP:{rp}|LV:{lv}|RV:{rv}{hist_tag}|"
+            f"B:{belief.cache_key(lho, rho)}|BM:{benchmark.cache_key()}|"
+            f"N:{n_samples}|S:{seed}"
+        )
+
+    def _get_or_sample_batch(
+        self,
+        state: PublicGameState,
+        belief: BeliefConstraints,
+        benchmark: BenchmarkConfig,
+        n_samples: int,
+        seed: int,
+        use_cache: bool,
+        cancel_event: threading.Event | None = None,
+        progress_callback: Callable[[float, str], None] | None = None,
+    ) -> tuple[SampleBatch, np.ndarray | int]:
+        s_key = self._sample_cache_key(state, belief, benchmark, n_samples, seed)
+        if use_cache:
+            with self._lock:
+                hit = self._sample_cache.get(s_key)
+                if hit is not None:
+                    self._sample_cache.move_to_end(s_key)
+                    return hit
+
+        batch = self.sampler.sample(
+            state=state,
+            constraints=belief,
+            n_samples=n_samples,
+            seed=seed,
+            cancel_event=cancel_event,
+            progress_callback=progress_callback,
+        )
+        bm_ns_scores = self._compute_benchmark_ns_scores(
+            state, batch, benchmark, cancel_event=cancel_event
+        )
+        if use_cache:
+            with self._lock:
+                self._sample_cache[s_key] = (batch, bm_ns_scores)
+                self._sample_cache.move_to_end(s_key)
+                while len(self._sample_cache) > self._sample_cache_capacity:
+                    self._sample_cache.popitem(last=False)
+        return batch, bm_ns_scores
 
     def evaluate_node(
         self,
@@ -191,15 +275,14 @@ class BridgeFishEvaluator:
         progress_callback: Callable[[float, str], None] | None = None,
         use_cache: bool = True,
     ) -> NodeEvaluation:
-        """Evaluate a PublicGameState node using PIMC + DDS."""
+        """Evaluate a PublicGameState node using the configured solver."""
         bm = benchmark if benchmark is not None else BenchmarkConfig()
         belief = constraints if constraints is not None else BeliefConstraints()
         cfg = config if config is not None else EvaluationConfig()
 
-        cache_key = (
-            f"{state.cache_key()}||{belief.cache_key(state.left_defender, state.right_defender)}"
-            f"||{bm.cache_key()}||{cfg.cache_key()}"
-        )
+        cfg_sig = make_global_config_signature(state, bm, belief, cfg, self.solver)
+        cache_key = f"{state.cache_key()}||{cfg_sig}"
+
         if use_cache:
             with self._lock:
                 cached = self._cache.get(cache_key)
@@ -207,7 +290,7 @@ class BridgeFishEvaluator:
                     self._cache.move_to_end(cache_key)
                     if progress_callback is not None:
                         progress_callback(1.0, "已命中缓存")
-                    return cached
+                    return replace(cached, request_id=request_id)
 
         t0 = time.perf_counter()
 
@@ -227,7 +310,6 @@ class BridgeFishEvaluator:
                 n_eff = 1.0
                 acc_rate = 1.0
             else:
-                # Reconstruct unique original deal to solve other_contract
                 batch = self.sampler.sample(
                     state, belief, n_samples=1, seed=cfg.seed, cancel_event=cancel_event
                 )
@@ -272,29 +354,27 @@ class BridgeFishEvaluator:
                 tricks_distribution={state.declarer_tricks: 1.0},
                 imp_distribution=imp_dist,
                 request_id=request_id,
+                config_signature=cfg_sig,
             )
             self._store_cache(cache_key, node_eval)
             return node_eval
 
-        # Sample conditional defender hands ONCE and share across ALL candidates
-        batch = self.sampler.sample(
+        # Sample conditional defender hands ONCE (or reuse across declarer/dummy plays)
+        batch, bm_ns_scores = self._get_or_sample_batch(
             state=state,
-            constraints=belief,
+            belief=belief,
+            benchmark=bm,
             n_samples=cfg.n_samples,
             seed=cfg.seed,
+            use_cache=use_cache,
             cancel_event=cancel_event,
             progress_callback=progress_callback,
-        )
-        bm_ns_scores = self._compute_benchmark_ns_scores(
-            state, batch, bm, cancel_event=cancel_event
         )
         weights = batch.weights
         target_tricks = state.contract.target_tricks
 
-        # Defender turn: compute PIMC node value without grading defender candidates
+        # Defender turn: compute node value without grading defender candidates
         if not state.is_declarer_turn:
-            if not isinstance(self.solver, PIMCDDSAdapter):
-                raise RuntimeError("Defender node valuation requires PIMCDDSAdapter")
             tricks_arr = self.solver.solve_state_tricks(
                 state,
                 batch,
@@ -333,6 +413,7 @@ class BridgeFishEvaluator:
                 tricks_distribution=weighted_discrete_distribution(tricks_arr, weights),
                 imp_distribution=weighted_discrete_distribution(imps, weights),
                 request_id=request_id,
+                config_signature=cfg_sig,
             )
             self._store_cache(cache_key, node_eval)
             if progress_callback is not None:
@@ -343,6 +424,7 @@ class BridgeFishEvaluator:
         legal_moves, tricks_matrix = self.solver.solve_candidates(
             state=state,
             batch=batch,
+            benchmark_ns_scores=bm_ns_scores,
             cancel_event=cancel_event,
             progress_callback=progress_callback,
         )
@@ -411,7 +493,6 @@ class BridgeFishEvaluator:
                 is_significant=paired.is_significant,
                 thresholds=cfg.thresholds,
             )
-            # Sort equivalent cards highest rank first for clean display
             eq_sorted = tuple(sorted(eq_cards, key=lambda c: -c.rank.value))
             candidates_raw.append(
                 CandidateEvaluation(
@@ -434,7 +515,13 @@ class BridgeFishEvaluator:
         candidates_sorted = tuple(
             sorted(
                 candidates_raw,
-                key=lambda c: (-c.expected_imp, -c.make_prob, -c.expected_tricks, c.card.suit.value, -c.card.rank.value),
+                key=lambda c: (
+                    -c.expected_imp,
+                    -c.make_prob,
+                    -c.expected_tricks,
+                    c.card.suit.value,
+                    -c.card.rank.value,
+                ),
             )
         )
 
@@ -463,6 +550,7 @@ class BridgeFishEvaluator:
             tricks_distribution=weighted_discrete_distribution(best_tricks_vec, weights),
             imp_distribution=weighted_discrete_distribution(best_imp_vec, weights),
             request_id=request_id,
+            config_signature=cfg_sig,
         )
         self._store_cache(cache_key, node_eval)
         if progress_callback is not None:
@@ -480,11 +568,7 @@ class BridgeFishEvaluator:
         progress_callback: Callable[[float, str], None] | None = None,
     ) -> tuple[list[NodeEvaluation], list[ValuationStepDecomposition]]:
         """Evaluate every node from ``start_step`` through ``full_state.step`` and
-        compute the Decision Loss / Information Update / Model Revaluation breakdown.
-
-        Default ``start_step=1`` corresponds to the moment declarer sees dummy
-        and the opening lead (first declarer decision point).
-        """
+        compute the Decision Loss / Information Update / Model Revaluation breakdown."""
         total_steps = full_state.step
         start_s = min(max(0, start_step), total_steps)
         steps_range = list(range(start_s, total_steps + 1))

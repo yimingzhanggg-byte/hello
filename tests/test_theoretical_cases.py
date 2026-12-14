@@ -89,10 +89,95 @@ def test_slam_make_prob_vs_expected_imp_ranking_divergence():
     assert e_imp_a > e_imp_b
 
 
-def test_all_six_curated_examples_evaluate_cleanly():
-    """Verify all 6 built-in example deals run end-to-end through the real PIMC+DDS engine."""
+def test_deal_6_real_evaluate_node_make_prob_vs_expected_imp_divergence():
+    """Verify Deal 6 exhibits genuine Make% vs Expected IMP ranking divergence
+    under real BridgeFishEvaluator.evaluate_node (n_samples >= 300, seed=42)."""
     deals = get_example_deals()
-    assert len(deals) == 6
+    rec = deals["6. 满贯成约率 vs 期望IMP (6NTX 严格排序分歧)"]
+    st = rec.to_public_state(len(rec.play_sequence))
+
+    ev = BridgeFishEvaluator()
+    res = ev.evaluate_node(
+        st,
+        benchmark=BenchmarkConfig(mode="manual", manual_ns_score=rec.benchmark_ns_score or -300),
+        config=EvaluationConfig(n_samples=300, seed=42),
+    )
+
+    found_divergence = False
+    for i, cand_a in enumerate(res.candidates):
+        for cand_b in res.candidates[i + 1 :]:
+            if cand_a.expected_imp > cand_b.expected_imp and cand_a.make_prob < cand_b.make_prob:
+                found_divergence = True
+                break
+        if found_divergence:
+            break
+    assert found_divergence, (
+        "Expected two legal moves with cand_a.expected_imp > cand_b.expected_imp "
+        f"and cand_a.make_prob < cand_b.make_prob; got {[(c.display_card, c.expected_imp, c.make_prob) for c in res.candidates]}"
+    )
+
+
+def test_deal_7_restricted_choice_weighter_flips_optimal_play():
+    """Deal 7 (限制性选择原理): Turning on RestrictedChoiceWeighter flips optimal play
+    from dropping SA to finessing ST, with finesse make_prob around 60%-72% vs drop ~45%-52%."""
+    from engine.belief import BeliefConstraints, RestrictedChoiceWeighter
+
+    deals = get_example_deals()
+    rec = deals["7. 限制性选择原理 (4♠ Restricted Choice 飞牌 vs 砸牌)"]
+    st = rec.to_public_state(len(rec.play_sequence))
+
+    ev = BridgeFishEvaluator()
+    bm = BenchmarkConfig(mode="manual", manual_ns_score=rec.benchmark_ns_score or 420)
+    cfg = EvaluationConfig(n_samples=500, seed=42)
+
+    res_rc = ev.evaluate_node(
+        st,
+        benchmark=bm,
+        constraints=BeliefConstraints(weighter=RestrictedChoiceWeighter()),
+        config=cfg,
+    )
+    cand_t = res_rc.find_candidate(Card.from_str("ST"))
+    cand_a = res_rc.find_candidate(Card.from_str("SA"))
+    assert cand_t is not None and cand_a is not None
+    assert cand_t.make_prob > cand_a.make_prob + 0.10
+    assert cand_t.expected_imp > cand_a.expected_imp + 1.0
+    assert 0.58 <= cand_t.make_prob <= 0.75
+
+
+def test_one_step_infoset_solver_mitigates_strategy_fusion():
+    """Verify OneStepInfoSetSolver significantly lowers the Strategy Fusion inflated
+    make_prob on the two-way heart finesse endgame down into the realistic ~45%-58% range."""
+    from engine.cards import parse_card_sequence
+    from engine.dds_adapter import OneStepInfoSetSolver, PIMCDDSAdapter
+
+    deals = get_example_deals()
+    rec5 = deals["5. 两面飞牌 (6NT Strategy Fusion 偏差案例)"]
+    st5 = rec5.to_public_state(4)
+    # Cash all 9 side-suit winners + HA, reaching the 3-card pure two-way heart finesse endgame
+    for card in parse_card_sequence(
+        "SK S8 S5 S6 S2 S9 SQ S7 D4 D3 DA D9 DK DT D5 D6 D2 DJ DQ D7 "
+        "C4 C3 CA C9 CK CT C5 C6 C2 CJ CQ C7 H2 H5 HA H7"
+    ):
+        st5 = st5.play(card)
+
+    bm = BenchmarkConfig(mode="manual", manual_ns_score=1440)
+    cfg = EvaluationConfig(n_samples=120, seed=42)
+
+    res_pimc = BridgeFishEvaluator(solver=PIMCDDSAdapter()).evaluate_node(
+        st5, benchmark=bm, config=cfg
+    )
+    res_info = BridgeFishEvaluator(solver=OneStepInfoSetSolver(top_k=4)).evaluate_node(
+        st5, benchmark=bm, config=cfg
+    )
+    assert res_info.make_prob < res_pimc.make_prob - 0.08
+    assert 0.45 <= res_info.make_prob <= 0.60
+    assert res_info.value_imp < res_pimc.value_imp - 1.0
+
+
+def test_all_seven_curated_examples_evaluate_cleanly():
+    """Verify all 7 built-in example deals run end-to-end through the real PIMC+DDS engine."""
+    deals = get_example_deals()
+    assert len(deals) == 7
     ev = BridgeFishEvaluator()
     for name, rec in deals.items():
         st = rec.to_public_state(len(rec.play_sequence))

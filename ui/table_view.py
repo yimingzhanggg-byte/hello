@@ -1,4 +1,4 @@
-"""Interactive bridge table view with strict hidden-hand isolation."""
+"""Interactive bridge table view with strict hidden-hand isolation and DDS variation defense."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from typing import Callable
 
 import streamlit as st
 
-from engine.cards import Card, Hand, SUITS_ORDER, Seat, Suit
+from engine.cards import Card, Hand, SUITS_ORDER, Seat
 from engine.game_state import FullDealRecord, PublicGameState
 
 
@@ -40,7 +40,6 @@ def _render_clickable_hand(
         st.markdown(_hand_html(hand), unsafe_allow_html=True)
         return
 
-    # Interactive card buttons grouped by suit
     for suit in SUITS_ORDER:
         suit_cards = hand.suit_cards(suit)
         if not suit_cards:
@@ -70,6 +69,7 @@ def _render_defender_box(
     state: PublicGameState,
     full_record: FullDealRecord | None,
     reveal_hidden: bool,
+    record_compatible: bool,
 ) -> None:
     is_active = state.current_seat == seat
     role = "首攻/左防 (LHO)" if seat == state.left_defender else "右防 (RHO)"
@@ -84,7 +84,7 @@ def _render_defender_box(
     void_str = " ".join(s.symbol for s in SUITS_ORDER if s in voids) if voids else "无"
     rem_cnt = state.remaining_count(seat)
 
-    if reveal_hidden and full_record is not None:
+    if reveal_hidden and full_record is not None and record_compatible:
         true_rem = full_record.true_remaining_hand(seat, state)
         st.markdown(_hand_html(true_rem), unsafe_allow_html=True)
         st.caption(f"⚠ 真实暗手（仅复盘显示，未参与估值）· 已知缺门: {void_str}")
@@ -104,12 +104,14 @@ def render_bridge_table(
     state: PublicGameState,
     full_record: FullDealRecord | None,
     reveal_hidden: bool,
+    record_compatible: bool,
     on_play_card: Callable[[Card], None],
     on_undo: Callable[[], None],
     on_step_prev: Callable[[], None],
     on_step_next: Callable[[], None],
     on_jump_start: Callable[[], None],
     can_step_next: bool,
+    on_dds_defense_play: Callable[[], None] | None = None,
 ) -> None:
     """Render the central N/E/S/W bridge table, current trick, status bar, and controls."""
     c = state.contract
@@ -133,9 +135,11 @@ def render_bridge_table(
         unsafe_allow_html=True,
     )
 
+    if full_record is not None and not record_compatible:
+        st.warning("⚠ 当前分支已脱离原牌谱真实暗手分布，已自动隐藏真实暗手并停用原牌谱自动防守。")
+
     legal_set = set(state.legal_moves())
 
-    # Helper to render any seat (visible if declarer/dummy, hidden otherwise)
     def render_seat(seat: Seat) -> None:
         known = state.known_hand_remaining(seat)
         if known is not None:
@@ -156,7 +160,7 @@ def render_bridge_table(
                 key_prefix=f"card_step{state.step}",
             )
         else:
-            _render_defender_box(seat, state, full_record, reveal_hidden)
+            _render_defender_box(seat, state, full_record, reveal_hidden, record_compatible)
 
     # Top: North
     render_seat(Seat.NORTH)
@@ -168,7 +172,6 @@ def render_bridge_table(
 
     with col_mid:
         trick_map: dict[Seat, Card] = dict(state.current_trick.plays)
-        # If current trick is empty and there is a completed trick, show the just-completed trick lightly
         showing_prev = False
         if not trick_map and state.completed_tricks:
             trick_map = dict(state.completed_tricks[-1].plays)
@@ -202,12 +205,12 @@ def render_bridge_table(
     # Bottom: South
     render_seat(Seat.SOUTH)
 
-    # Defender manual input when it is a defender's turn
+    # Defender manual input + replay / DDS defense simulator when it is a defender's turn
     if not state.is_finished and not state.is_declarer_turn:
         cur_seat = state.current_seat
         assert cur_seat is not None
         st.markdown("---")
-        d_cols = st.columns([2.2, 1.0, 1.3])
+        d_cols = st.columns([2.0, 1.0, 1.4])
         legal_def = state.legal_moves()
         options = [c.code for c in legal_def]
         labels = {c.code: c.pretty for c in legal_def}
@@ -227,6 +230,24 @@ def render_bridge_table(
                 use_container_width=True,
             ):
                 on_step_next()
+        elif full_record is not None and record_compatible and on_dds_defense_play is not None:
+            if d_cols[2].button(
+                "🤖 按真实牌局 DDS 最优防守出牌",
+                key=f"def_dds_btn_{state.step}",
+                type="primary",
+                use_container_width=True,
+                help="仅在牌桌模拟器层使用四家真实牌通过 DDS 选出防守方应对牌，严禁传入庄家估值引擎。",
+            ):
+                on_dds_defense_play()
+
+        # Also offer DDS optimal defense when on prefix if user wants to compare against recorded defense
+        if can_step_next and full_record is not None and record_compatible and on_dds_defense_play is not None:
+            if st.button(
+                "🤖 改用真实牌局 DDS 最优防守出牌（变例探索）",
+                key=f"def_dds_alt_btn_{state.step}",
+                use_container_width=True,
+            ):
+                on_dds_defense_play()
 
     # Navigation bar
     st.markdown("<div style='height:0.35rem;'></div>", unsafe_allow_html=True)

@@ -1,7 +1,8 @@
-"""Conditional Monte Carlo deal sampler respecting public state and belief constraints."""
+"""Conditional Monte Carlo deal sampler using exact combinatorial suit decomposition."""
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -9,7 +10,11 @@ from typing import Callable
 
 import numpy as np
 
-from engine.belief import BeliefConstraints, UnsatisfiableConstraintsError
+from engine.belief import (
+    BeliefConstraints,
+    UnsatisfiableConstraintsError,
+    shape_tuple_matches_specs,
+)
 from engine.cards import Card, Hand, SUITS_ORDER, Seat, Suit
 from engine.game_state import PublicGameState
 
@@ -64,11 +69,17 @@ class SampleBatch:
 
 
 class ConditionalSampler:
-    """Generates conditional Monte Carlo samples of unknown defender hands.
+    """Generates strictly unbiased conditional Monte Carlo samples of unknown defender hands.
 
-    Uses constructive pre-assignment for fixed cards and known/inferred voids
-    (zero-card suits), followed by uniform shuffling of remaining unknown cards
-    and strict rejection checks against all hard constraints.
+    Algorithm:
+    1. Constructive pre-assignment for fixed key cards and known/inferred voids.
+    2. Exact enumeration of all valid 4-suit length tuples ``k = (k0, k1, k2, k3)``
+       summing to ``need_lho`` that satisfy both defenders' suit-length bounds
+       and allowed-shape specs, weighted by ``prod(comb(F_i, k_i))``.
+       If no valid tuple exists, raises ``UnsatisfiableConstraintsError`` immediately.
+    3. Exact marginal sampling of tuple ``k`` followed by uniform without-replacement
+       card selection inside each suit, then fast array-level HCP & optional
+       custom_filter / Bayesian weighter evaluation.
     """
 
     def __init__(self, max_attempts_multiplier: int = 200, min_max_attempts: int = 25_000) -> None:
@@ -103,9 +114,7 @@ class ConditionalSampler:
 
         unknown_sorted = sorted(state.unknown_cards, key=lambda c: (c.suit.value, -c.rank.value))
 
-        # Constructive pre-assignment:
-        # 1) Fixed cards still in unknown pool
-        # 2) Suits where one defender cannot hold any more cards (inferred void or played == max_len)
+        # Constructive pre-assignment for fixed cards and known/inferred voids
         lho_forced: list[Card] = []
         rho_forced: list[Card] = []
         free_pool: list[Card] = []
@@ -155,7 +164,7 @@ class ConditionalSampler:
                 f"free pool has {len(free_pool)} cards"
             )
 
-        # Deterministic case: 0 free cards (e.g. end of hand or all remaining cards forced)
+        # Deterministic case: 0 free cards
         if len(free_pool) == 0:
             lho_orig = Hand(list(lho_played) + lho_forced)
             rho_orig = Hand(list(rho_played) + rho_forced)
@@ -189,11 +198,15 @@ class ConditionalSampler:
                 elapsed_ms=elapsed_ms,
             )
 
-        # Fast precomputed arrays for rejection checks before building Hand objects
-        rng = np.random.Generator(np.random.PCG64(seed))
-        n_free = len(free_pool)
-        free_suits = np.array([c.suit.value for c in free_pool], dtype=np.int8)
-        free_hcps = np.array([c.hcp for c in free_pool], dtype=np.int16)
+        # Group free pool by suit
+        suit_free_cards: list[tuple[Card, ...]] = [
+            tuple(c for c in free_pool if c.suit.value == s_i) for s_i in range(4)
+        ]
+        suit_free_hcps: list[np.ndarray] = [
+            np.array([c.hcp for c in suit_free_cards[s_i]], dtype=np.int16)
+            for s_i in range(4)
+        ]
+        F = [len(suit_free_cards[s_i]) for s_i in range(4)]
 
         # Base counts from played + forced cards
         lho_base_suit = [0, 0, 0, 0]
@@ -209,10 +222,9 @@ class ConditionalSampler:
 
         lho_base_hcp = sum(c.hcp for c in lho_played) + sum(c.hcp for c in lho_forced)
         rho_base_hcp = sum(c.hcp for c in rho_played) + sum(c.hcp for c in rho_forced)
-        total_free_hcp = int(np.sum(free_hcps))
-        total_free_suit = [int(np.sum(free_suits == i)) for i in range(4)]
+        total_free_hcp = sum(int(arr.sum()) for arr in suit_free_hcps)
 
-        # Effective bounds on free cards assigned to LHO (automatically checks both LHO and RHO!)
+        # Effective suit bounds on free cards assigned to LHO
         lho_free_suit_lo = [0, 0, 0, 0]
         lho_free_suit_hi = [0, 0, 0, 0]
         for i, s in enumerate(SUITS_ORDER):
@@ -220,10 +232,10 @@ class ConditionalSampler:
             r_lo, r_hi = c_rho.suit_lengths[s]
             lo_from_l = l_lo - lho_base_suit[i]
             hi_from_l = l_hi - lho_base_suit[i]
-            lo_from_r = total_free_suit[i] - (r_hi - rho_base_suit[i])
-            hi_from_r = total_free_suit[i] - (r_lo - rho_base_suit[i])
+            lo_from_r = F[i] - (r_hi - rho_base_suit[i])
+            hi_from_r = F[i] - (r_lo - rho_base_suit[i])
             lo_eff = max(0, lo_from_l, lo_from_r)
-            hi_eff = min(total_free_suit[i], hi_from_l, hi_from_r)
+            hi_eff = min(F[i], hi_from_l, hi_from_r)
             if lo_eff > hi_eff:
                 raise UnsatisfiableConstraintsError(
                     f"Contradictory suit-length constraints in {s.letter}"
@@ -244,56 +256,137 @@ class ConditionalSampler:
         if lho_free_hcp_lo > lho_free_hcp_hi:
             raise UnsatisfiableConstraintsError("Contradictory HCP constraints between defenders")
 
-        need_shape_or_custom = bool(
-            c_lho.allowed_shapes or c_rho.allowed_shapes or belief.custom_filter is not None
-        )
+        # Phase 1: Exact enumeration of valid 4-suit length tuples (k0, k1, k2, k3)
+        valid_tuples: list[tuple[int, int, int, int]] = []
+        tuple_weights: list[int] = []
+        has_lho_shapes = bool(c_lho.allowed_shapes)
+        has_rho_shapes = bool(c_rho.allowed_shapes)
+
+        for k0 in range(lho_free_suit_lo[0], lho_free_suit_hi[0] + 1):
+            for k1 in range(lho_free_suit_lo[1], lho_free_suit_hi[1] + 1):
+                if k0 + k1 > need_lho:
+                    break
+                for k2 in range(lho_free_suit_lo[2], lho_free_suit_hi[2] + 1):
+                    k3 = need_lho - k0 - k1 - k2
+                    if not (lho_free_suit_lo[3] <= k3 <= lho_free_suit_hi[3]):
+                        continue
+                    if has_lho_shapes:
+                        lho_shape = (
+                            lho_base_suit[0] + k0,
+                            lho_base_suit[1] + k1,
+                            lho_base_suit[2] + k2,
+                            lho_base_suit[3] + k3,
+                        )
+                        if not shape_tuple_matches_specs(lho_shape, c_lho.allowed_shapes):
+                            continue
+                    if has_rho_shapes:
+                        rho_shape = (
+                            rho_base_suit[0] + F[0] - k0,
+                            rho_base_suit[1] + F[1] - k1,
+                            rho_base_suit[2] + F[2] - k2,
+                            rho_base_suit[3] + F[3] - k3,
+                        )
+                        if not shape_tuple_matches_specs(rho_shape, c_rho.allowed_shapes):
+                            continue
+                    comb_w = (
+                        math.comb(F[0], k0)
+                        * math.comb(F[1], k1)
+                        * math.comb(F[2], k2)
+                        * math.comb(F[3], k3)
+                    )
+                    if comb_w > 0:
+                        valid_tuples.append((k0, k1, k2, k3))
+                        tuple_weights.append(comb_w)
+
+        if not valid_tuples:
+            raise UnsatisfiableConstraintsError(
+                "No valid suit-length / shape distribution satisfies both defenders' constraints"
+            )
+
+        w_arr = np.array(tuple_weights, dtype=np.float64)
+        probs = w_arr / float(np.sum(w_arr))
+        cdf = np.cumsum(probs)
+        cdf[-1] = 1.0  # avoid float rounding overshoot
+
+        # Phase 2: Exact marginal tuple sampling + within-suit uniform selection + HCP/filter
+        rng = np.random.Generator(np.random.PCG64(seed))
+        suit_idx_templates = [np.arange(F[s_i], dtype=np.int32) for s_i in range(4)]
+        need_hcp_check = not (lho_free_hcp_lo <= 0 and lho_free_hcp_hi >= total_free_hcp)
+        lho_forced_tuple = tuple(lho_forced)
+        rho_forced_tuple = tuple(rho_forced)
 
         max_attempts = max(self.min_max_attempts, n_samples * self.max_attempts_multiplier)
         samples: list[SampledDeal] = []
         weights_list: list[float] = []
         attempted = 0
-        idx_arr = np.arange(n_free, dtype=np.int32)
-
-        # Progress reporting cadence
         report_every = max(1, n_samples // 20)
+        n_tuples = len(valid_tuples)
 
         while len(samples) < n_samples and attempted < max_attempts:
             if cancel_event is not None and cancel_event.is_set():
                 raise CancelledError("Sampling cancelled by user")
 
             attempted += 1
-            perm = rng.permutation(idx_arr)
-            lho_idx = perm[:need_lho]
+            if n_tuples == 1:
+                ks = valid_tuples[0]
+            else:
+                u = rng.random()
+                t_idx = int(np.searchsorted(cdf, u, side="right"))
+                if t_idx >= n_tuples:
+                    t_idx = n_tuples - 1
+                ks = valid_tuples[t_idx]
 
-            # Fast HCP check
-            lho_f_hcp = int(free_hcps[lho_idx].sum())
-            if not (lho_free_hcp_lo <= lho_f_hcp <= lho_free_hcp_hi):
-                continue
-
-            # Fast suit length check
-            lho_f_suits = free_suits[lho_idx]
-            ok_suits = True
+            # Sample within each suit independently and uniformly without replacement
+            lho_sel_indices: list[np.ndarray | None] = [None, None, None, None]
+            lho_f_hcp = 0
             for s_i in range(4):
-                cnt = int(np.count_nonzero(lho_f_suits == s_i))
-                if not (lho_free_suit_lo[s_i] <= cnt <= lho_free_suit_hi[s_i]):
-                    ok_suits = False
-                    break
-            if not ok_suits:
+                ki = ks[s_i]
+                fi = F[s_i]
+                if ki == 0:
+                    continue
+                if ki == fi:
+                    lho_sel_indices[s_i] = suit_idx_templates[s_i]
+                    if need_hcp_check:
+                        lho_f_hcp += int(suit_free_hcps[s_i].sum())
+                else:
+                    perm = rng.permutation(suit_idx_templates[s_i])
+                    sel = perm[:ki]
+                    lho_sel_indices[s_i] = sel
+                    if need_hcp_check:
+                        lho_f_hcp += int(suit_free_hcps[s_i][sel].sum())
+
+            if need_hcp_check and not (lho_free_hcp_lo <= lho_f_hcp <= lho_free_hcp_hi):
                 continue
 
-            rho_idx = perm[need_lho:]
-            lho_rem_cards = tuple(lho_forced) + tuple(free_pool[i] for i in lho_idx)
-            rho_rem_cards = tuple(rho_forced) + tuple(free_pool[i] for i in rho_idx)
+            lho_rem_list: list[Card] = list(lho_forced_tuple)
+            rho_rem_list: list[Card] = list(rho_forced_tuple)
+            for s_i in range(4):
+                fi = F[s_i]
+                if fi == 0:
+                    continue
+                cards_i = suit_free_cards[s_i]
+                ki = ks[s_i]
+                if ki == 0:
+                    rho_rem_list.extend(cards_i)
+                elif ki == fi:
+                    lho_rem_list.extend(cards_i)
+                else:
+                    sel = lho_sel_indices[s_i]
+                    assert sel is not None
+                    sel_set = set(int(x) for x in sel)
+                    for idx_c, card in enumerate(cards_i):
+                        if idx_c in sel_set:
+                            lho_rem_list.append(card)
+                        else:
+                            rho_rem_list.append(card)
+
+            lho_rem_cards = tuple(lho_rem_list)
+            rho_rem_cards = tuple(rho_rem_list)
             lho_orig = Hand(lho_played + lho_rem_cards)
             rho_orig = Hand(rho_played + rho_rem_cards)
 
-            if need_shape_or_custom:
-                if not c_lho.matches_original_hand(lho_orig):
-                    continue
-                if not c_rho.matches_original_hand(rho_orig):
-                    continue
-                if belief.custom_filter is not None and not belief.custom_filter(lho_orig, rho_orig):
-                    continue
+            if belief.custom_filter is not None and not belief.custom_filter(lho_orig, rho_orig):
+                continue
 
             w = float(belief.weighter.weight(lho_orig, rho_orig, state))
             if w <= 0.0:

@@ -409,3 +409,70 @@ class FullDealRecord:
     def true_remaining_hand(self, seat: Seat, public_state: PublicGameState) -> Hand:
         """Return a seat's true remaining cards (for post-mortem UI toggle ONLY)."""
         return self.hands[seat].without(public_state.played_by(seat))
+
+    def is_compatible_with_play_history(self, public_state: PublicGameState) -> bool:
+        """Return True iff every card in ``public_state.play_history`` belongs to its
+        seat's true initial hand and obeys true follow-suit rules."""
+        if (
+            self.hands[self.contract.declarer] != public_state.declarer_initial_hand
+            or self.hands[self.contract.dummy] != public_state.dummy_initial_hand
+            or self.contract != public_state.contract
+        ):
+            return False
+        rem = {s: set(self.hands[s].cards) for s in SEATS_ORDER}
+        cur_trick_len = 0
+        led_suit: Suit | None = None
+        for seat, card in public_state.play_history:
+            if card not in rem[seat]:
+                return False
+            if cur_trick_len == 0:
+                led_suit = card.suit
+            elif led_suit is not None and card.suit != led_suit:
+                if any(c.suit == led_suit for c in rem[seat]):
+                    return False
+            rem[seat].remove(card)
+            cur_trick_len += 1
+            if cur_trick_len == 4:
+                cur_trick_len = 0
+                led_suit = None
+        return True
+
+    def choose_dds_defense_card(self, public_state: PublicGameState) -> Card:
+        """UI-layer table simulator ONLY: choose an optimal DDS defense card using the
+        true 4 hands when exploring a variation branch.
+
+        NEVER called by ``BridgeFishEvaluator`` or any declarer valuation code.
+        """
+        if public_state.is_finished or public_state.is_declarer_turn:
+            raise IllegalPlayError("Not a defender turn")
+        if not self.is_compatible_with_play_history(public_state):
+            raise IllegalPlayError("Current play history is incompatible with true deal hands")
+
+        from endplay.dds.solve import SolveMode, solve_board
+        from endplay.types import Deal as EndplayDeal
+
+        seat_cards: dict[Seat, set[Card]] = {
+            s: set(self.true_remaining_hand(s, public_state).cards) for s in SEATS_ORDER
+        }
+        cur_plays = public_state.current_trick.plays
+        for seat, card in cur_plays:
+            seat_cards[seat].add(card)
+
+        pbn = (
+            f"N:{Hand(seat_cards[Seat.NORTH]).to_pbn()} "
+            f"{Hand(seat_cards[Seat.EAST]).to_pbn()} "
+            f"{Hand(seat_cards[Seat.SOUTH]).to_pbn()} "
+            f"{Hand(seat_cards[Seat.WEST]).to_pbn()}"
+        )
+        deal = EndplayDeal(pbn)
+        deal.trump = public_state.contract.denom.to_endplay()
+        deal.first = public_state.current_trick_leader.to_endplay()
+        for _seat, card in cur_plays:
+            deal.play(card.to_endplay())
+
+        solved = solve_board(deal, mode=SolveMode.OptimalOne)
+        first_pair = next(iter(solved), None)
+        if first_pair is None:
+            raise RuntimeError("DDS failed to produce a legal defense card")
+        return Card.from_endplay(first_pair[0])
+

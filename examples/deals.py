@@ -1,18 +1,18 @@
 """Curated bridge deals covering classic declarer play themes and theoretical edge cases.
 
-Includes all 6 benchmark test cases:
+Includes 7 benchmark test cases:
 1. Simple Finesse (标准飞牌)
 2. Safety Play (安全打法)
 3. Suit Split / Drop vs Finesse (牌型概率)
 4. Ruffing in the Short Trump Hand (短将吃)
 5. Two-Way Finesse — Strategy Fusion Case (两面飞牌 Strategy Fusion 偏差案例)
-6. Slam Make% vs Expected IMP Divergence (满贯成约率与期望IMP排序不一致案例)
+6. Slam Make% vs Expected IMP Divergence (满贯成约率与期望IMP严格分歧案例)
+7. Principle of Restricted Choice (限制性选择原理 飞牌 vs 砸牌)
 """
 
 from __future__ import annotations
 
 from engine.cards import (
-    Card,
     Contract,
     Denom,
     DoubledState,
@@ -29,11 +29,6 @@ def get_example_deals() -> dict[str, FullDealRecord]:
     deals: dict[str, FullDealRecord] = {}
 
     # 1. 标准飞牌 (Simple Finesse) — 6S by South, Both Vul
-    # 11 top tricks (5S? No, 4S if K offside + 3H + 3D + 1C? Wait:
-    # South: AQ654.AK2.A32.A2 (5-3-3-2, 19 HCP)
-    # North: 873.Q54.KQ4.K543 (3-3-3-4, 10 HCP)
-    # Top tricks: 1S (A) + 3H + 3D + 2C = 9, plus 3 more spades = 12 if S finesse works (and 3-2 or Kx onside).
-    # Opening lead: West leads CQ. After winning CA, declarer must decide whether to finesse SQ or bang SA.
     deals["1. 标准飞牌 (6♠ 黑桃飞牌)"] = FullDealRecord(
         title="标准飞牌：6♠ 黑桃飞牌",
         description=(
@@ -53,9 +48,7 @@ def get_example_deals() -> dict[str, FullDealRecord]:
             Seat.WEST: Hand.from_pbn("KT2.JT98.JT9.QJ9"),
             Seat.EAST: Hand.from_pbn("J9.763.8765.T876"),
         },
-        play_sequence=tuple(
-            parse_card_sequence("CQ C3 C6 CA")
-        ),
+        play_sequence=tuple(parse_card_sequence("CQ C3 C6 CA")),
         benchmark_ns_score=680,
         other_table_contract=Contract(
             level=4, denom=Denom.SPADES, declarer=Seat.SOUTH, vulnerability=Vulnerability.BOTH
@@ -64,19 +57,12 @@ def get_example_deals() -> dict[str, FullDealRecord]:
     )
 
     # 2. 安全打法 (Safety Play) — 4S by South, NS Vul
-    # 9-card trump suit: South AKJ95 vs North T842 (missing Q763).
-    # Side losers: 2 clubs + 1 diamond = 3 side losers if clubs are AK offside, or 2 side losers so can afford 1 trump loser, NOT 2!
-    # South: AKJ95.AK2.A32.32 (5-3-3-2)
-    # North: T842.Q43.K54.A54 (4-3-3-3)
-    # Top tricks outside spades: 3H + 2D + 1C = 6. Need 4 spade tricks (can afford 1 spade loser, not 2!).
-    # Wait: if South has 2 losing clubs? No, South has 32 opposite A54 -> 1 club loser, 1 diamond loser -> 2 side losers!
-    # So declarer can afford 1 trump loser (making 4S = 10 tricks), must NOT lose 2 trump tricks to 4-0 split!
     deals["2. 安全打法 (4♠ 九张将牌防 4-0)"] = FullDealRecord(
         title="安全打法：4♠ 九张将牌防 4-0 分布",
         description=(
             "南北 4♠（南北有局），另一桌 4♠= (+620)。西家首攻 ♥J。"
             "庄家有 1 墩方块输张和 1 墩草花输张，将牌持 AKJ95 对 T842（缺 Q763）。"
-            "如果先拔 ♠A 可安全防范东家持 Q763 四张将牌（反飞），而贸然打小或顺序不当可能面临失误。"
+            "先拔大牌可安全防范单侧 4-0 分布。"
         ),
         contract=Contract(
             level=4,
@@ -98,12 +84,7 @@ def get_example_deals() -> dict[str, FullDealRecord]:
         notes="经典安全打法：9张将牌缺 Q 时，允许输 1 墩将牌，先拔大牌可防范单侧 4-0 分布。",
     )
 
-    # 3. 牌型概率 (Suit Split / Drop vs Finesse) — 6NT by South, NV
-    # South: AKJ95.AK2.A32.A2 (5-3-3-2)
-    # North: T842.Q43.KQ4.K54 (4-3-3-3)
-    # Outside spades: 3H + 3D + 2C = 8 top tricks. Need ALL 5 spade tricks (or 4 spade tricks = 12 total)!
-    # Wait: 3H + 3D + 2C = 8, plus 4 spades = 12 tricks! To make 6NT need 4 spade tricks (can't afford 2 losers),
-    # or make it 7NT (need all 5 spade tricks = 0 spade losers -> classic Nine Never: 2-2 drop 52% vs finesse 48%!).
+    # 3. 牌型概率 (Suit Split / Drop vs Finesse) — 7NT by South, NV
     deals["3. 牌型概率 (7NT 九张缺Q 砸vs飞)"] = FullDealRecord(
         title="牌型概率：7NT 九张黑桃缺 Q（砸 vs 飞）",
         description=(
@@ -132,26 +113,6 @@ def get_example_deals() -> dict[str, FullDealRecord]:
     )
 
     # 4. 短将吃 (Ruffing in the Short Trump Hand) — 4S by South, NV
-    # South: AKQJ5.AK2.A32.43 (5-3-3-2)
-    # North: 842.654.K4.AK652 (3-3-2-5)
-    # Tricks: 5S + 2H + 2D + 2C = 11? Wait: if South has 1H loser, 1D loser, 0C?
-    # Let's make South have 3 losers if he draws 3 rounds of trumps!
-    # South: AKQJ5.A32.A43.32 (5-3-3-2) -> losers: 2H, 1D, 1C = 4 losers!
-    # North: 842.K54.K2.A6542 (3-3-2-5) -> 1H loser, 1D loser (ruffable in North!), 1C? Wait:
-    # South: 5S, 1H(A), 1D(A), 0C; North: K in H, K in D, A in C ->
-    # Total top tricks = 5S + 2H + 2D + 1C = 10? Wait if South has 2H + 1D + 1C losers = 4 losers -> only 9 tricks unless ruffs 3rd diamond in North!
-    # Let's check:
-    # South: AKQJ5.A32.A43.32
-    # North: 842.654.K2.AK652 -> 5S + 1H + 2D + 2C = 10? Wait: South has 2H losers + 1D loser (3rd diamond) = 3 losers -> 10 tricks already!
-    # To require the diamond ruff for the 10th trick, South needs 4 losers without the ruff (e.g. 2H + 1D + 1C):
-    # South: AKQJ5.A32.A43.32 (5-3-3-2)
-    # North: 842.654.K2.AQ652 -> no, give North K6542 in clubs instead of AK652, and West AQ in clubs!
-    # South: AKQJ5.A32.A43.43 (17 HCP)
-    # North: 842.754.K2.AK652 -> still 2C tricks. Instead North: 842.754.K2.K7652 (6 HCP, 1C trick if A onside? No, give South A in clubs and North Q? Better: give West/East AK of hearts and South Q32, North 754? Then 3H losers + 1D loser = 4 losers!).
-    # YES! South: AKQJ5.Q32.A43.A2 (5-3-3-2, 19 HCP)
-    # North: 842.754.K2.K7652 (3-3-2-5, 6 HCP) -> West leads HK!
-    # Without ruffing 3rd diamond in North (short trump hand), declarer loses 3H (if AK in EW) + 1D = 4 losers -> DOWN 1!
-    # By ruffing the 3rd diamond in North BEFORE drawing 3 rounds of trumps, declarer scores 5S + 1 ruff + 2D + 2C = 10 tricks!
     deals["4. 短将吃 (4♠ 清将前先在明手将吃)"] = FullDealRecord(
         title="短将吃：4♠ 清将前必须在明手将吃方块",
         description=(
@@ -179,17 +140,13 @@ def get_example_deals() -> dict[str, FullDealRecord]:
     )
 
     # 5. 两面飞牌 Strategy Fusion 案例 (Two-Way Finesse — Strategy Fusion)
-    # 6NT by South, Both Vul, benchmark = 1440.
-    # Top tricks: 3S (AKQ) + 3D (AKQ) + 3C (AKQ) + 2H (AK) = 11 tricks.
-    # Heart suit: South AJ43 vs North KT92 (missing Q8765 — symmetric two-way finesse!).
-    # Single-dummy true success rate: ~50%. PIMC + DDS success rate: ~100% (classic Strategy Fusion!).
     deals["5. 两面飞牌 (6NT Strategy Fusion 偏差案例)"] = FullDealRecord(
         title="Strategy Fusion 典型案例：6NT 两面飞牌",
         description=(
             "南北 6NT（双方有局），另一桌 6NT= (+1440)。西家首攻 ♠J。"
             "庄家有 11 墩顶张，红心持 AJ43 对 KT92（缺 Q8765），属于完全对称的两面飞牌。"
             "真实单明手最优成约率约 50%，但 PIMC+DDS 在每个样本中都知道 ♥Q 的位置并分别选对方向，"
-            "从而严重高估成约率与期望 IMP——这是 V0.1 必须明确标注的 Strategy Fusion 理论限制。"
+            "从而严重高估成约率与期望 IMP。切换至「一步信息集前瞻」求解模式可在关键猜牌节点显著缓解此偏差。"
         ),
         contract=Contract(
             level=6,
@@ -209,52 +166,84 @@ def get_example_deals() -> dict[str, FullDealRecord]:
             level=6, denom=Denom.NT, declarer=Seat.SOUTH, vulnerability=Vulnerability.BOTH
         ),
         notes=(
-            "理论记录（Strategy Fusion）：单明手最优成约率≈50%，期望IMP≈-8.5（对照 1440）；"
-            "PIMC+DDS 因每个样本拥有完全信息，会给出接近 100% 的成约率与接近 0 的期望 IMP，存在显著正向偏差。"
+            "理论记录（Strategy Fusion）：单明手最优成约率≈50%；PIMC+DDS 会显著高估。"
+            "推进至仅剩红心两面飞牌节点后，对比 PIMC 与「一步信息集前瞻」可直观看到偏差缓解。"
         ),
     )
 
-    # 6. 满贯成约率与期望IMP排序不一致案例 (Slam Make% vs Expected IMP Divergence)
-    # 6SX by South (Both Vul), benchmark = -100 (other table 6S-1).
-    # In 6SX Vul vs -100:
-    #   Make (+1660): diff +1760 -> +18 IMP
-    #   Down 1 (-200): diff -100 -> -3 IMP
-    #   Down 2 (-500): diff -400 -> -9 IMP
-    #   Down 3 (-800): diff -700 -> -12 IMP
-    #   Down 4 (-1100): diff -1000 -> -14 IMP
-    # At trick 1, West leads CA (or DA), South is in 6SX where one card/line risks going down extra undertricks
-    # when trying for a slightly higher make chance, OR a card guarantees -1 vs risking -3 for a tiny make gain.
-    # Let's craft a crisp endgame / mid-hand position where two legal moves have opposite orderings in Make% vs E[IMP]!
-    # Position: 6SX Vul by South, benchmark = -100.
-    # South: AKQ765.A2.KQ2.32
-    # North: J432.K3.A43.A542
-    # West leads CQ, North wins CA. Wait — let's keep a full 52-card deal where trick 1/later decision shows divergence.
-    deals["6. 满贯成约率 vs 期望IMP (6♠X 风险收益权衡)"] = FullDealRecord(
-        title="满贯成约率与期望 IMP 权衡：6♠X 有局",
+    # 6. 满贯成约率与期望IMP严格分歧案例 (6NTX Vul vs other table 6NT-3 = -300)
+    # South: AKQJ987.AKQ.65.2 (7S + 3H + 1D = 11 top tricks, NO club stopper!)
+    # North: 32.5432.AQ43.654
+    # Trick 1: W leads HJ, N H2, E H6, S wins HA.
+    # Trick 2: S leads D5, W plays D7, North MUST decide:
+    #   - DA (safe cash-out for 11 tricks, down 1 = -200 -> +3 IMP vs -300): Make% ~2.7%, E[IMP] ~ +3.42 (BEST!)
+    #   - DQ (risky finesse for 12 tricks): Make% ~48.7% (18x higher!), but when DK is in East,
+    #     East cashes 5-6 running clubs (down 5-6 = -1400/-1700 -> -15/-16 IMP), so E[IMP] ~ +1.11 (MISTAKE!)
+    deals["6. 满贯成约率 vs 期望IMP (6NTX 严格排序分歧)"] = FullDealRecord(
+        title="满贯成约率与期望 IMP 严格分歧：6NTX 有局",
         description=(
-            "南北 6♠X（双方有局），另一桌 6♠-1 (NS -100)。"
-            "在有局加倍满贯中，宕 1 (-200 -> -3 IMP)、宕 2 (-500 -> -9 IMP) 与宕 3 (-800 -> -12 IMP) "
-            "的 IMP 惩罚呈强烈非线性，导致追求更高成约率的激进打法未必具有更高的期望 IMP。"
+            "南北 6NTX（双方有局），另一桌 6NT-3 (NS -300)。西家首攻 ♥J 后庄家赢进 ♥A，第 2 墩出 ♦5，"
+            "西家跟 ♦7，明手面临 ♦A（安全兑现 11 墩保宕一）与 ♦Q（冒险飞牌搏成约）的抉择。"
+            "♦Q 成约率高达 ~49%（远高于 ♦A 的 ~3%），但一旦飞牌失败东家将连拔草花长套导致大宕，"
+            "因此 ♦A 的期望 IMP (+3.4) 严格高于 ♦Q (+1.1)——完美展现期望 IMP 与成约率排序相反。"
         ),
         contract=Contract(
             level=6,
-            denom=Denom.SPADES,
+            denom=Denom.NT,
             declarer=Seat.SOUTH,
             doubled=DoubledState.DOUBLED,
             vulnerability=Vulnerability.BOTH,
         ),
         hands={
-            Seat.SOUTH: Hand.from_pbn("AKQ765.A4.KQ2.32"),
-            Seat.NORTH: Hand.from_pbn("J432.K3.A43.A654"),
-            Seat.WEST: Hand.from_pbn("T9.QJT98.JT9.KQJ"),
-            Seat.EAST: Hand.from_pbn("8.7652.8765.T987"),
+            Seat.SOUTH: Hand.from_pbn("AKQJ987.AKQ.65.2"),
+            Seat.NORTH: Hand.from_pbn("32.5432.AQ43.654"),
+            Seat.WEST: Hand.from_pbn("T65.JT98.J87.KJT"),
+            Seat.EAST: Hand.from_pbn("4.76.KT92.AQ9873"),
         },
-        play_sequence=tuple(parse_card_sequence("CK")),
-        benchmark_ns_score=-100,
+        play_sequence=tuple(parse_card_sequence("HJ H2 H6 HA D5 D7")),
+        benchmark_ns_score=-300,
         other_table_contract=Contract(
-            level=6, denom=Denom.SPADES, declarer=Seat.SOUTH, vulnerability=Vulnerability.BOTH
+            level=6, denom=Denom.NT, declarer=Seat.SOUTH, vulnerability=Vulnerability.BOTH
         ),
-        notes="有局加倍满贯下，单次样本分差先转 IMP 再求期望的非线性效应最为显著。",
+        notes="经典 IMP 风险控制：♦A 成约率仅 ~3%，但期望 IMP (+3.4) 显著高于成约率 ~49% 的 ♦Q (+1.1)！",
+    )
+
+    # 7. 限制性选择原理 (Principle of Restricted Choice) — 4S NV
+    # South: AT985.AK2.A32.32 (missing QJ63 in spades, 3 side losers -> need 0 trump losers!)
+    # North: K742.654.K54.A54
+    # Trick 1: W leads HQ, N H4, E H7, S wins HA.
+    # Trick 2: S crosses to DK (D2 D8 DK D7).
+    # Trick 3: N leads SK, E S3, S S5, W drops SQ!
+    # Trick 4: N leads S2, E follows S6, South (AT98) decides: ST (finesse) vs SA (drop)!
+    # Under Uniform prior: SA (~61%) beats ST (~48%).
+    # Under RestrictedChoiceWeighter: W dropping SQ from QJ gets likelihood 1/2 vs singleton Q (1.0),
+    # flipping optimal play to ST finesse (~64% vs ~48%, +1.7 IMP)!
+    deals["7. 限制性选择原理 (4♠ Restricted Choice 飞牌 vs 砸牌)"] = FullDealRecord(
+        title="限制性选择原理：4♠ 飞牌 vs 砸牌",
+        description=(
+            "南北 4♠（双方无局），另一桌 4♠= (+420)。庄家有 3 墩旁花输张，将牌持 AT985 对 K742（缺 QJ63），"
+            "必须将牌零输张方能成约。第 3 墩明手拔 ♠K 时西家掉下 ♠Q！第 4 墩明手再出 ♠2，东家跟 ♠6，"
+            "庄家须抉择用 ♠T 飞牌还是拔 ♠A 硬砸。"
+            "在侧边栏将先验权重模型切换为「限制性选择贝叶斯修正」后，♠T 飞牌的成约率与期望 IMP 将反超 ♠A。"
+        ),
+        contract=Contract(
+            level=4,
+            denom=Denom.SPADES,
+            declarer=Seat.SOUTH,
+            vulnerability=Vulnerability.NONE,
+        ),
+        hands={
+            Seat.SOUTH: Hand.from_pbn("AT985.AK2.A32.32"),
+            Seat.NORTH: Hand.from_pbn("K742.654.K54.A54"),
+            Seat.WEST: Hand.from_pbn("Q.QJT9.QT98.KQJT"),
+            Seat.EAST: Hand.from_pbn("J63.873.J76.9876"),
+        },
+        play_sequence=tuple(parse_card_sequence("HQ H4 H7 HA D2 D8 DK D7 SK S3 S5 SQ S2 S6")),
+        benchmark_ns_score=420,
+        other_table_contract=Contract(
+            level=4, denom=Denom.SPADES, declarer=Seat.SOUTH, vulnerability=Vulnerability.NONE
+        ),
+        notes="开启「限制性选择贝叶斯修正 (Restricted Choice)」后，西家从 QJ 掉 Q 的似然权重减半，♠T 飞牌成为最优解。",
     )
 
     return deals
