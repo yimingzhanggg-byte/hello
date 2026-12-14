@@ -1,0 +1,6 @@
+endplay>=0.5.12
+streamlit>=1.38.0
+numpy>=1.26.0
+pandas>=2.1.0
+plotly>=5.20.0
+pytest>=8.0.0
